@@ -96,6 +96,10 @@ p{margin:0}
 .rk.ok{background:var(--ok-soft);color:var(--ok)}
 .rk.miss{background:var(--bad-soft);color:var(--bad)}
 .note{font-size:14px;padding:10px 12px;border-radius:10px;background:var(--surface-2);border-left:3px solid var(--accent)}
+.tag.cb{background:var(--accent);color:var(--accent-ink)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.links{display:flex;flex-wrap:wrap;gap:2px 18px;margin-top:4px}
+.link.mid{justify-self:center}
 
 /* Nästa pass */
 .hero{display:grid;gap:10px;padding-block:4px 2px}
@@ -330,6 +334,15 @@ function toLocalInput(iso) { const d = new Date(iso); return `${ymd(d)}T${pad(d.
 function fromLocalInput(v) { const d = new Date(v); return isNaN(d) ? null : d.toISOString(); }
 function daysAgo(iso) { const a = new Date(iso); a.setHours(0, 0, 0, 0); const b = new Date(); b.setHours(0, 0, 0, 0); return Math.round((b - a) / 864e5); }
 const agoText = n => n <= 0 ? 'idag' : n === 1 ? 'igår' : `${n} dagar sedan`;
+const isYmd = v => typeof v === 'string' && /^\d{4}-\d\d-\d\d$/.test(v);
+function pd(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
+function dayDiff(a, b) { return Math.round((pd(b) - pd(a)) / 864e5); }
+function addDays(d, n) { const x = new Date(d); x.setDate(x.getDate() + n); return x; }
+function fmtRange(a, b) {
+  const A = pd(a), B = pd(b), da = x => `${x.getDate()} ${MONTHS[x.getMonth()]}`;
+  if (a === b) return da(A);
+  return A.getMonth() === B.getMonth() && A.getFullYear() === B.getFullYear() ? `${A.getDate()}–${da(B)}` : `${da(A)}–${da(B)}`;
+}
 
 /* ---------- Lagring ---------- */
 let storageOk = true;
@@ -341,7 +354,7 @@ function mergeSettings(x) {
   if (!PROGRAMS[st.phase]) st.phase = 1;
   return st;
 }
-function freshState() { return { settings: clone(DEFAULTS), sessions: [], active: null, lastBackup: null, setupDone: false }; }
+function freshState() { return { settings: clone(DEFAULTS), sessions: [], active: null, lastBackup: null, setupDone: false, comeback: null, sickHandled: null }; }
 function load() {
   let s = null;
   try { const raw = localStorage.getItem(KEY); if (raw) s = JSON.parse(raw); } catch (e) { storageOk = false; }
@@ -350,7 +363,17 @@ function load() {
   const out = Object.assign(base, s);
   out.settings = mergeSettings(s.settings);
   out.sessions = Array.isArray(s.sessions) ? s.sessions.filter(validSession) : [];
+  out.comeback = validComeback(s.comeback);
   return out;
+}
+function validComeback(c) {
+  if (!c || typeof c !== 'object' || typeof c.created !== 'string' || isNaN(Date.parse(c.created)) || !c.lifts || typeof c.lifts !== 'object') return null;
+  const lifts = {};
+  for (const [k, x] of Object.entries(c.lifts)) if (LIFTS[k] && x && typeof x.target === 'number' && typeof x.start === 'number') lifts[k] = { target: x.target, start: x.start };
+  if (!Object.keys(lifts).length) return null;
+  const day = ymd(new Date(c.created));
+  return { id: String(c.id || uid()), from: isYmd(c.from) ? c.from : day, to: isYmd(c.to) ? c.to : day, fever: !!c.fever,
+    pct: clamp(+c.pct || 10, 5, 30), n: clamp(Math.round(+c.n) || 2, 1, 6), created: c.created, lifts };
 }
 function save() { try { localStorage.setItem(KEY, JSON.stringify(S)); storageOk = true; } catch (e) { storageOk = false; } }
 function requestPersist() { try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {} }
@@ -381,7 +404,23 @@ function liftLog(lift) {
   for (const s of sortedSessions()) for (const l of s.lifts) if (l.lift === lift) out.push({ date: s.date, weight: l.weight, ok: isSuccess(l) });
   return out;
 }
-function nextFor(lift) {
+function nextFor(lift) { return comebackFor(lift) || normalNext(lift); }
+/* Återstart efter sjukdom: vikterna sänks och ökar jämnt tillbaka till vikten före sjukdomen
+   på c.n pass, räknat i pass sedan återstarten lades in. Missar du ett set blir det samma vikt
+   igen. När en övning har körts på målvikten gäller de vanliga reglerna för den. */
+function sessionsSince(iso) { return S.sessions.filter(s => s.date > iso).length; }
+function comebackFor(lift) {
+  const c = S.comeback, x = c && c.lifts[lift]; if (!x) return null;
+  const post = liftLog(lift).filter(e => e.date > c.created);
+  if (post.some(e => e.weight >= x.target - 1e-9)) return null;
+  const k = sessionsSince(c.created);
+  let w = k >= c.n ? x.target : roundW(x.start + (x.target - x.start) * k / c.n, 'nearest');
+  const last = post[post.length - 1];
+  if (last) w = last.ok ? Math.max(w, last.weight) : last.weight;
+  return { weight: fix(Math.min(w, x.target)), reason: 'comeback', k, n: c.n, target: x.target };
+}
+function comebackActive() { return !!S.comeback && liftsInProgram().some(l => comebackFor(l)); }
+function normalNext(lift) {
   const st = S.settings, log = liftLog(lift);
   if (!log.length) return { weight: st.start[lift], reason: 'start' };
   const last = log[log.length - 1];
@@ -485,6 +524,7 @@ function planRow(x) {
     up: `<span class="tag up">+${kg(x.weight - x.from)} kg</span>`,
     same: `<span class="tag">Samma vikt · försök ${x.fails + 1}</span>`,
     deload: `<span class="tag down">−${st.deloadPct} % efter ${x.fails} missar</span>`,
+    comeback: x.k < x.n ? `<span class="tag cb">Återstart ${x.k + 1}/${x.n}</span><span>mot ${kg(x.target)} kg</span>` : `<span class="tag cb">Tillbaka på förra vikten</span>`,
   }[x.reason];
   return `<li><div><div class="pname">${LIFTS[x.lift].name}</div><div class="psub"><span class="num">${x.sets}×${x.reps}</span>${tag}</div></div><div class="pweight num">${kg(x.weight)}<small>kg</small></div></li>`;
 }
@@ -496,9 +536,25 @@ function backupBanner() {
   const n = unbacked(); if (!n) return '';
   return `<section class="banner"><div><b>${n} pass utan backup</b><small>${S.lastBackup ? 'Senaste backup ' + fmtDay(S.lastBackup) : 'Ingen backup gjord ännu'}</small></div><button class="btn sm" data-act="backup">Spara till Drive</button></section>`;
 }
+function comebackNote(c) {
+  const left = c.n - sessionsSince(c.created);
+  const when = left > 1 ? `Efter ${left} lättare pass är du tillbaka på dina gamla vikter.` : left === 1 ? 'Efter det här passet är du tillbaka på dina gamla vikter.' : 'Nu är du tillbaka på dina gamla vikter. Klarar du dem ökar de som vanligt igen.';
+  return `<div class="note"><b>Återstart efter sjukdom</b> ${fmtRange(c.from, c.to)}${c.fever ? ', med feber' : ''}. Vikterna är sänkta ${c.pct} % och ökar för varje pass. ${when} Avbryt passet om du får bröstsmärta, hjärtklappning, ovanlig andfåddhet eller yrsel.
+    <div class="links"><button class="link" data-act="sick-edit">Ändra</button><button class="link" data-act="sick-end">Avsluta återstarten</button></div></div>`;
+}
+function sickBanners(last, cb) {
+  if (cb || !last) return '';
+  const o = sharedSickOffer();
+  if (o) return `<section class="banner"><div><b>Sjuk ${fmtRange(o.from, o.to)}${o.fever ? ', med feber' : ''}</b><small>Du markerade det i Smidigare. Lägg in en återstart här också, så sänks vikterna och byggs upp igen.</small></div><div class="stack-sm"><button class="btn sm" data-act="sick-offer">Lägg in</button><button class="btn sm ghost" data-act="sick-dismiss">Nej tack</button></div></section>`;
+  const gap = daysAgo(last.date);
+  if (gap >= 8) return `<section class="banner"><div><b>${gap} dagar sedan förra passet</b><small>Varit sjuk? Lägg in en återstart, så sänks vikterna och byggs upp igen.</small></div><button class="btn sm" data-act="sick">Återstart</button></section>`;
+  return '';
+}
 function renderPlan() {
   const letter = ui.choose || nextWorkout();
   const ss = sortedSessions(), last = ss[ss.length - 1];
+  const cb = comebackActive() ? S.comeback : null;
+  const banner = sickBanners(last, cb);
   let info = 'Första passet. Ta det lugnt och fokusera på tekniken.', warn = '';
   if (last) {
     info = `Förra passet: ${last.workout}, ${fmtDay(last.date)} (${agoText(daysAgo(last.date))})`;
@@ -506,13 +562,16 @@ function renderPlan() {
   }
   return `<header class="top"><div class="brand">Stångloggen</div><div class="aux">${fmtDay(new Date().toISOString())}</div></header>
   <div class="stack">
+    ${banner}
     <section class="hero">
-      <div class="eyebrow">Nästa pass</div>
+      <div class="eyebrow">Nästa pass${cb ? ' · återstart' : ''}</div>
       <div class="hero-row"><h1 class="workout">Pass <span>${letter}</span></h1><button class="btn ghost sm" data-act="switch">Byt till ${letter === 'A' ? 'B' : 'A'}</button></div>
       <p class="muted">${esc(info)}</p>
       ${warn}
+      ${cb ? comebackNote(cb) : ''}
       <ol class="plan">${plan(letter).map(planRow).join('')}</ol>
       <button class="btn primary block" data-act="start">Starta passet</button>
+      ${last && !cb && !banner ? '<button class="link mid" data-act="sick">Varit sjuk? Lägg in en återstart</button>' : ''}
     </section>
     ${backupBanner()}
     ${last ? `<section class="card">
@@ -720,6 +779,7 @@ function renderSettings() {
         <li>Ändrar du vikten under passet räknas nästa pass från vikten du faktiskt körde.</li>
         <li>Uppvärmning: tom stång 2×5, sedan ett till tre set med stigande vikt och färre reps. Vila ${fmtRest(st.restWarm)} mellan dem.</li>
         <li>Vila ${fmtRest(st.restOk)} efter ett lyckat arbetsset och ${fmtRest(st.restFail)} efter en miss.</li>
+        <li>Har du varit sjuk väljer du <b>Varit sjuk?</b> under Pass. Vikterna sänks 10 % och är tillbaka där du var på tredje passet. Efter feber sänks de 20 % och är tillbaka på fjärde passet. Efter mer än tre veckors uppehåll, eller tio sjukdagar, sänks de 5 % till och det tar ett pass till. Det går att ändra.</li>
       </ul></details>
     </section>
     <section class="card">
@@ -795,6 +855,98 @@ async function updateWakeLock() {
   } catch (e) { wl = null; }
 }
 
+/* ---------- Återstart efter sjukdom ----------
+   Sjukperioden delas med Smidigare genom en gemensam nyckel i localStorage (samma ursprung,
+   mrlundvik.github.io). Den andra appen erbjuder då att lägga in samma period. */
+const SHARED_SICK = 'traning.sjuk';
+function readSharedSick() {
+  try { const o = JSON.parse(localStorage.getItem(SHARED_SICK) || 'null'); return o && o.id && isYmd(o.from) && isYmd(o.to) ? o : null; } catch (e) { return null; }
+}
+function writeSharedSick(o) { try { localStorage.setItem(SHARED_SICK, JSON.stringify(o)); } catch (e) {} }
+function sharedSickOffer() {
+  const o = readSharedSick();
+  if (!o || o.app === 'stangloggen' || o.id === S.sickHandled || (S.comeback && S.comeback.id === o.id)) return null;
+  return S.sessions.length && dayDiff(o.to, ymd()) <= 14 ? o : null;
+}
+// Tumregel: −10 % och 2 lättare pass, −20 % och 3 pass efter feber. Långt uppehåll ger 5 % och ett pass till.
+function sickDefaults(s) {
+  const last = sortedSessions().pop(), gap = last ? daysAgo(last.date) : 0;
+  const long = gap >= 21 || dayDiff(s.from, s.to) + 1 >= 10;
+  return { pct: (s.fever ? 20 : 10) + (long ? 5 : 0), n: (s.fever ? 3 : 2) + (long ? 1 : 0) };
+}
+// Målvikten är vikten före sjukdomen: senaste vikten, eller lägre om en sänkning redan väntade.
+function sickTargets(pct, prev) {
+  const st = S.settings;
+  return liftsInProgram().map(l => {
+    let target;
+    if (prev && prev.lifts[l]) target = prev.lifts[l].target;
+    else { const log = liftLog(l); if (!log.length) return null; target = Math.min(log[log.length - 1].weight, normalNext(l).weight); }
+    if (target <= st.bar) return null;
+    const start = Math.max(st.bar, Math.min(roundW(target * (1 - pct / 100), 'nearest'), fix(target - stepW())));
+    return { lift: l, target, start };
+  }).filter(Boolean);
+}
+function sickDyn() {
+  const s = ui.sick, t = ymd(), prev = comebackActive() ? S.comeback : null;
+  const rows = sickTargets(s.pct, prev).map(x => `<tr><td><b>${LIFTS[x.lift].name}</b></td><td class="num">${kg(x.start)} → ${kg(x.target)} kg</td></tr>`).join('');
+  return `<div><div class="label">Hade du feber?</div><div class="seg" role="group" aria-label="Hade du feber?"><button data-act="sick-fever" data-v="1" aria-pressed="${s.fever === true}">Ja</button><button data-act="sick-fever" data-v="0" aria-pressed="${s.fever === false}">Nej</button></div></div>
+    ${s.fever ? `<p class="note">Träna aldrig med feber. Vänta tills febern har varit borta i minst ett dygn, utan febernedsättande medicin, och du känner dig frisk.${s.to >= t ? ' <b>Du är sjuk idag, så vänta med passet.</b>' : ''}</p>` : ''}
+    <div class="srows">${stepperRow('Sänk vikterna med', '', s.pct + ' %', 'sickPct')}${stepperRow('Lättare pass', 'innan du är tillbaka på dina vikter', s.n + ' st', 'sickN')}</div>
+    ${rows ? `<div><div class="label">Från sänkt vikt till vikten före sjukdomen</div><div class="tablewrap"><table class="dtable">${rows}</table></div></div>` : ''}
+    <p class="muted small">Vikterna ökar för varje pass. Pass ${s.n + 1} är du tillbaka på samma vikter som före sjukdomen, sedan ökar de som vanligt. Avbryt passet och kontakta vården om du får bröstsmärta, hjärtklappning, ovanlig andfåddhet eller yrsel.</p>`;
+}
+function sickHtml() {
+  const s = ui.sick, t = ymd();
+  return `<p class="muted small">Ange när du var sjuk. Vikterna sänks och ökar sedan jämnt, så att du är tillbaka på din gamla nivå efter några pass.</p>
+    <div class="grid2"><label class="field"><span class="cap">Första sjukdagen</span><input type="date" id="sick-from" data-sick="from" value="${s.from}" max="${t}"></label><label class="field"><span class="cap">Sista sjukdagen</span><input type="date" id="sick-to" data-sick="to" value="${s.to}" max="${t}"></label></div>
+    <div id="sickDyn" class="sheet-body">${sickDyn()}</div>`;
+}
+function refreshSick() {
+  const s = ui.sick, el = $('#sickDyn'); if (!s || !el) return;
+  el.innerHTML = sickDyn();
+  const f = $('#sick-from'), t = $('#sick-to');
+  if (f) f.value = s.from; if (t) t.value = s.to;
+}
+function onSickDate(el) {
+  const s = ui.sick, key = el.dataset.sick; if (!s) return;
+  if (!isYmd(el.value)) { el.value = s[key]; return; }
+  const t = ymd(); s[key] = el.value > t ? t : el.value;
+  if (s.from > s.to) { if (key === 'from') s.to = s.from; else s.from = s.to; }
+  if (!s.touched) Object.assign(s, sickDefaults(s));
+  refreshSick();
+}
+async function openSick(pre) {
+  const prev = comebackActive() ? S.comeback : null, p = pre || prev;
+  const t = ymd(), yest = ymd(addDays(new Date(), -1)), last = sortedSessions().pop();
+  let from = yest;
+  if (last) { const d = ymd(addDays(new Date(last.date), 1)); if (d < from) from = d; }
+  if (dayDiff(from, t) > 30) from = ymd(addDays(new Date(), -7));
+  ui.sick = p ? { id: p.id, from: p.from, to: p.to, fever: p.fever, pct: p.pct, n: p.n, touched: false, shared: !!p.shared }
+              : { from, to: yest, fever: null, touched: false };
+  if (!ui.sick.pct) Object.assign(ui.sick, sickDefaults(ui.sick));
+  for (;;) {
+    const ok = await sheet({ title: 'Återstart efter sjukdom', html: sickHtml(), actions: [{ label: prev ? 'Spara ändringen' : 'Lägg in återstarten', kind: 'primary', value: true }, { label: 'Avbryt', kind: 'ghost', value: false }] });
+    if (!ok) { ui.sick = null; return; }
+    if (ui.sick.fever == null) { toast('Välj om du hade feber'); continue; }
+    break;
+  }
+  const s = ui.sick; ui.sick = null;
+  const lifts = {};
+  for (const x of sickTargets(s.pct, prev)) lifts[x.lift] = { target: x.target, start: x.start };
+  if (!Object.keys(lifts).length) return toast('Det finns inga tidigare vikter att räkna från');
+  const id = s.id || uid();
+  S.comeback = { id, from: s.from, to: s.to, fever: !!s.fever, pct: s.pct, n: s.n, created: prev ? prev.created : new Date().toISOString(), lifts };
+  S.sickHandled = id;
+  if (!s.shared) writeSharedSick({ id, from: s.from, to: s.to, fever: !!s.fever, app: 'stangloggen' });
+  ui.choose = null; save(); render(); window.scrollTo(0, 0);
+  toast(prev ? 'Återstarten är ändrad' : 'Återstarten är inlagd. Vikterna är sänkta.');
+}
+async function endComeback() {
+  const ok = await sheet({ title: 'Avsluta återstarten?', html: '<p>Nästa pass räknas som vanligt från vikterna du körde senast.</p>', actions: [{ label: 'Avsluta återstarten', kind: 'primary', value: true }, { label: 'Avbryt', kind: 'ghost', value: false }] });
+  if (!ok) return;
+  S.comeback = null; save(); render(); toast('Återstarten är avslutad');
+}
+
 /* ---------- Spara pass ---------- */
 const names = ls => ls.map(l => LIFTS[l.lift].name.toLowerCase()).join(', ').replace(/^./, c => c.toUpperCase());
 async function finish() {
@@ -821,16 +973,19 @@ async function finish() {
   if (idx >= 0) S.sessions[idx] = session; else S.sessions.push(session);
   S.sessions.sort((a, b) => a.date.localeCompare(b.date));
   S.setupDone = true;
+  const cbDone = !!S.comeback && !comebackActive();
+  if (cbDone) S.comeback = null;
   if (live) { S.active = null; ui.timer = null; tick(); } else ui.editing = null;
   save(); requestPersist(); render(); window.scrollTo(0, 0); updateWakeLock();
   if (live) {
     const nl = nextWorkout(), nx = plan(nl);
     const html = `<ul class="results">${session.lifts.map(resultRow).join('')}</ul>
+      ${cbDone ? '<p class="note">Återstarten är klar. Du är tillbaka på vikterna från före sjukdomen, och nu ökar de som vanligt igen.</p>' : ''}
       <div><div class="label">Nästa pass · ${nl}</div><p>${nx.map(x => `${LIFTS[x.lift].name} <b class="num">${kg(x.weight)} kg</b>`).join(' · ')}</p></div>
       <p class="muted small">Spara en backup på Google Drive, så finns historiken kvar om du byter telefon.</p>`;
     const v = await sheet({ title: 'Passet är sparat', html, actions: [{ label: 'Spara backup till Drive', kind: 'primary', value: 'backup' }, { label: 'Stäng', kind: 'ghost', value: null }] });
     if (v === 'backup') shareBackup();
-  } else toast('Passet är sparat');
+  } else toast(cbDone ? 'Passet är sparat. Återstarten är klar.' : 'Passet är sparat');
 }
 async function discard() {
   const d = cur(); if (!d) return;
@@ -856,7 +1011,7 @@ async function openSession(id) {
 }
 
 /* ---------- Backup ---------- */
-function backupJson() { return JSON.stringify({ app: 'stangloggen', format: 1, exported: new Date().toISOString(), data: { settings: S.settings, sessions: S.sessions } }); }
+function backupJson() { return JSON.stringify({ app: 'stangloggen', format: 1, exported: new Date().toISOString(), data: { settings: S.settings, sessions: S.sessions, comeback: S.comeback, sickHandled: S.sickHandled } }); }
 function markBackup() { S.lastBackup = new Date().toISOString(); save(); render(); }
 function downloadFile(name, blob) {
   const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name;
@@ -913,6 +1068,7 @@ async function onRestoreFile(input) {
   if (!ok) return;
   S.settings = mergeSettings(data.settings);
   S.sessions = sessions.sort((a, b) => a.date.localeCompare(b.date));
+  S.comeback = validComeback(data.comeback); S.sickHandled = data.sickHandled || null;
   S.setupDone = true; S.lastBackup = new Date().toISOString();
   save(); requestPersist(); ui.tab = 'pass'; ui.editing = null; render(); window.scrollTo(0, 0);
   toast(`${sessions.length} pass är återställda`);
@@ -927,6 +1083,11 @@ async function resetAll() {
 
 /* ---------- Händelser ---------- */
 function adjust(kind, key, dir) {
+  if (kind === 'sickPct' || kind === 'sickN') {
+    const s = ui.sick; if (!s) return;
+    if (kind === 'sickPct') s.pct = clamp(s.pct + dir * 5, 5, 30); else s.n = clamp(s.n + dir, 1, 6);
+    s.touched = true; refreshSick(); return;
+  }
   const st = S.settings;
   if (kind === 'start') st.start[key] = clamp(fix(st.start[key] + dir * stepW()), 0, 500);
   else if (kind === 'inc') st.inc[key] = clamp(fix(st.inc[key] + dir * stepW()), 0, 20);
@@ -982,6 +1143,11 @@ document.addEventListener('click', e => {
     case 'toggle': S.settings[b.dataset.key] = !!b.checked; save(); render(); updateWakeLock(); break;
     case 'install': if (ui.installEvt) { const ev = ui.installEvt; ev.prompt(); ev.userChoice.finally(() => { ui.installEvt = null; render(); }); } break;
     case 'reset': resetAll(); break;
+    case 'sick': case 'sick-edit': openSick(); break;
+    case 'sick-offer': { const o = sharedSickOffer(); if (o) openSick({ id: o.id, from: o.from, to: o.to, fever: !!o.fever, shared: true }); break; }
+    case 'sick-dismiss': { const o = readSharedSick(); if (o) { S.sickHandled = o.id; save(); render(); } break; }
+    case 'sick-fever': if (ui.sick) { ui.sick.fever = b.dataset.v === '1'; if (!ui.sick.touched) Object.assign(ui.sick, sickDefaults(ui.sick)); refreshSick(); } break;
+    case 'sick-end': endComeback(); break;
   }
 });
 /* Långt tryck på ett set tömmer just det setet */
@@ -1010,6 +1176,7 @@ document.addEventListener('contextmenu', e => { if (e.target.closest('.set')) e.
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.id === 'restoreFile') { onRestoreFile(t); return; }
+  if (t.dataset && t.dataset.sick) { onSickDate(t); return; }
   const f = t.dataset && t.dataset.f; if (!f) return;
   const d = cur(); if (!d) return;
   if (f === 'weight') { const n = parseNum(t.value); if (n != null && n < 1000) d.lifts[+t.dataset.i].weight = fix(n); persist(d); render(); }

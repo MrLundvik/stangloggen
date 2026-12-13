@@ -36,6 +36,19 @@ Dina pass sparas bara i telefonen, inte på webbplatsen.
 - Uppvärmning: tom stång 2×5, sedan ett till tre set med stigande vikt och färre reps.
 - Vilotimern startar när du trycker på ett set: 3 min efter ett lyckat arbetsset, 5 min efter en miss och 1 min efter ett uppvärmningsset. Tiderna går att ändra under Inställningar.
 
+## Efter sjukdom
+
+Välj **Varit sjuk? Lägg in en återstart** under Pass. Har det gått minst 8 dagar sedan förra passet frågar appen själv. Ange första och sista sjukdagen och om du hade feber.
+
+- Utan feber sänks vikterna 10 %, och du är tillbaka på vikterna från före sjukdomen på tredje passet.
+- Efter feber sänks de 20 %, och du är tillbaka på fjärde passet.
+- Efter mer än tre veckors uppehåll, eller minst tio sjukdagar, sänks de 5 % till och det tar ett pass till.
+- Vikterna ökar jämnt för varje pass. Missar du ett set blir det samma vikt nästa gång. När en övning är tillbaka på sin gamla vikt gäller de vanliga reglerna igen.
+- Procent och antal pass går att ändra innan du lägger in återstarten, och återstarten kan ändras eller avslutas under Pass.
+- Träna inte med feber. Vänta tills febern har varit borta i minst ett dygn och du känner dig frisk (1177: *Kan man träna fast man är lite sjuk?*).
+
+Sjukperioden delas med [Smidigare](https://mrlundvik.github.io/smidigare/), eftersom båda apparna ligger på samma adress (`mrlundvik.github.io`). Markerar du sjukdom i den ena appen frågar den andra om du vill lägga in samma period. Inget skickas någonstans: det är en gemensam post i telefonens lagring (`traning.sjuk` i `localStorage`).
+
 ## Uppdatera appen
 
 Appen publiceras med GitHub Pages från grenen `main`, mappen `/` (root).
